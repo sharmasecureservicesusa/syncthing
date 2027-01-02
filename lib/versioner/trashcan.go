@@ -25,6 +25,7 @@ type trashcan struct {
 	folderFs        fs.Filesystem
 	versionsFs      fs.Filesystem
 	cleanoutDays    int
+	maxSize         int64
 	copyRangeMethod fs.CopyRangeMethod
 }
 
@@ -32,11 +33,14 @@ func newTrashcan(cfg config.FolderConfiguration) Versioner {
 	cleanoutDays, _ := strconv.Atoi(cfg.Versioning.Params["cleanoutDays"])
 	// On error we default to 0, "do not clean out the trash can"
 
+	maxSize, _ := strconv.ParseInt(cfg.Versioning.Params["maxSize"], 10, 64)
+
 	s := &trashcan{
+		maxSize:         maxSize,
 		folderFs:        cfg.Filesystem(),
 		versionsFs:      versionerFsFromFolderCfg(cfg),
 		cleanoutDays:    cleanoutDays,
-		copyRangeMethod: cfg.CopyRangeMethod,
+		copyRangeMethod: cfg.CopyRangeMethod.ToFS(),
 	}
 
 	l.Debugf("instantiated %#v", s)
@@ -56,7 +60,9 @@ func (t *trashcan) String() string {
 }
 
 func (t *trashcan) Clean(ctx context.Context) error {
-	return cleanByDay(ctx, t.versionsFs, t.cleanoutDays)
+	return cleanByAgeAndSize(ctx, t.versionsFs, t.cleanoutDays, t.maxSize, func(_ string, info fs.FileInfo) (time.Time, bool) {
+		return info.ModTime(), true
+	})
 }
 
 func (t *trashcan) GetVersions() (map[string][]FileVersion, error) {
@@ -68,6 +74,10 @@ func (t *trashcan) Restore(filepath string, versionTime time.Time) error {
 	// existing A as we'd overwrite the old A version, therefore when we archive existing file, we archive it with a
 	// tag but when the restoration is finished, we rename it (untag it). This is only important if when restoring A,
 	// there already exists a file at the same location
+
+	// If we restore a deleted file, there won't be a conflict and archiving won't happen thus there won't be anything
+	// in the archive to rename afterwards. Log whether the file exists prior to restoring.
+	_, dstPathErr := t.folderFs.Lstat(filepath)
 
 	taggedName := ""
 	tagger := func(name, tag string) string {
@@ -82,9 +92,18 @@ func (t *trashcan) Restore(filepath string, versionTime time.Time) error {
 		return name
 	}
 
-	err := restoreFile(t.copyRangeMethod, t.versionsFs, t.folderFs, filepath, versionTime, tagger)
-	if taggedName == "" {
+	if err := restoreFile(t.copyRangeMethod, t.versionsFs, t.folderFs, filepath, versionTime, tagger); taggedName == "" {
 		return err
+	}
+
+	// If a deleted file was restored, even though the RenameOrCopy method is robust, check if the file exists and
+	// skip the renaming function if this is the case.
+	if fs.IsNotExist(dstPathErr) {
+		if _, err := t.folderFs.Lstat(filepath); err != nil {
+			return err
+		}
+
+		return nil
 	}
 
 	return t.versionsFs.Rename(taggedName, filepath)

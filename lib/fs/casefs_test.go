@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestRealCase(t *testing.T) {
@@ -28,17 +30,20 @@ func TestRealCase(t *testing.T) {
 		testRealCase(t, newFakeFilesystem(t.Name()+"?insens=true"))
 	})
 	t.Run("actual", func(t *testing.T) {
-		fsys, tmpDir := setup(t)
-		defer os.RemoveAll(tmpDir)
+		fsys, _ := setup(t)
 		testRealCase(t, fsys)
 	})
 }
 
+func newCaseFilesystem(fsys Filesystem) *caseFilesystem {
+	return globalCaseFilesystemRegistry.get(fsys).(*caseFilesystem)
+}
+
 func testRealCase(t *testing.T, fsys Filesystem) {
-	testFs := NewCaseFilesystem(fsys).(*caseFilesystem)
+	testFs := newCaseFilesystem(fsys)
 	comps := []string{"Foo", "bar", "BAZ", "bAs"}
 	path := filepath.Join(comps...)
-	testFs.MkdirAll(filepath.Join(comps[:len(comps)-1]...), 0777)
+	testFs.MkdirAll(filepath.Join(comps[:len(comps)-1]...), 0o777)
 	fd, err := testFs.Create(path)
 	if err != nil {
 		t.Fatal(err)
@@ -79,20 +84,19 @@ func TestRealCaseSensitive(t *testing.T) {
 		testRealCaseSensitive(t, newFakeFilesystem(t.Name()))
 	})
 	t.Run("actual", func(t *testing.T) {
-		fsys, tmpDir := setup(t)
-		defer os.RemoveAll(tmpDir)
+		fsys, _ := setup(t)
 		testRealCaseSensitive(t, fsys)
 	})
 }
 
 func testRealCaseSensitive(t *testing.T, fsys Filesystem) {
-	testFs := NewCaseFilesystem(fsys).(*caseFilesystem)
+	testFs := newCaseFilesystem(fsys)
 
 	names := make([]string, 2)
 	names[0] = "foo"
 	names[1] = strings.ToUpper(names[0])
 	for _, n := range names {
-		if err := testFs.MkdirAll(n, 0777); err != nil {
+		if err := testFs.MkdirAll(n, 0o777); err != nil {
 			if IsErrCaseConflict(err) {
 				t.Skip("Filesystem is case-insensitive")
 			}
@@ -120,8 +124,7 @@ func TestCaseFSStat(t *testing.T) {
 		testCaseFSStat(t, newFakeFilesystem(t.Name()+"?insens=true"))
 	})
 	t.Run("actual", func(t *testing.T) {
-		fsys, tmpDir := setup(t)
-		defer os.RemoveAll(tmpDir)
+		fsys, _ := setup(t)
 		testCaseFSStat(t, fsys)
 	})
 }
@@ -139,7 +142,7 @@ func testCaseFSStat(t *testing.T, fsys Filesystem) {
 		sensitive = false
 	}
 
-	testFs := NewCaseFilesystem(fsys)
+	testFs := newCaseFilesystem(fsys)
 	_, err = testFs.Stat("FOO")
 	if sensitive {
 		if IsNotExist(err) {
@@ -154,31 +157,54 @@ func testCaseFSStat(t *testing.T, fsys Filesystem) {
 	}
 }
 
-func BenchmarkWalkCaseFakeFS100k(b *testing.B) {
-	const entries = 100_000
-	fsys, paths, err := fakefsForBenchmark(entries, 0)
+func BenchmarkWalkCaseFS(b *testing.B) {
+	var fsys Filesystem
+	var paths []string
+	var err error
+	if path := os.Getenv("BENCH_FS_PATH"); path != "" {
+		testingRootCloseDelay = 15 * time.Second
+		b.Cleanup(func() {
+			testingRootCloseDelay = 0
+		})
+		fsys, paths, err = realfsForTest(path)
+	} else {
+		fsys, paths, err = fakefsForTest(100_000, 0)
+	}
 	if err != nil {
 		b.Fatal(err)
 	}
+	entries := len(paths)
 	b.Run("rawfs", func(b *testing.B) {
-		fakefs := unwrapFilesystem(fsys).(*fakefs)
-		fakefs.resetCounters()
-		benchmarkWalkFakeFS(b, fsys, paths, 0, "")
-		fakefs.reportMetricsPerOp(b)
-		fakefs.reportMetricsPer(b, entries, "entry")
+		fakefs, ok := unwrapFilesystem[*fakeFS](fsys)
+		if ok {
+			fakefs.resetCounters()
+		}
+		benchmarkWalkFS(b, fsys, paths, 0, "")
+		if ok {
+			fakefs.reportMetricsPerOp(b)
+			fakefs.reportMetricsPer(b, float64(entries), "entry")
+		}
 		b.ReportAllocs()
 	})
 	b.Run("casefs", func(b *testing.B) {
 		// Construct the casefs manually or it will get cached and the benchmark is invalid.
 		casefs := &caseFilesystem{
 			Filesystem: fsys,
-			realCaser:  newDefaultRealCaser(fsys),
+			realCaser: &defaultRealCaser{
+				fs:    fsys,
+				cache: newCaseCache(),
+			},
 		}
-		fakefs := unwrapFilesystem(fsys).(*fakefs)
-		fakefs.resetCounters()
-		benchmarkWalkFakeFS(b, casefs, paths, 0, "")
-		fakefs.reportMetricsPerOp(b)
-		fakefs.reportMetricsPer(b, entries, "entry")
+
+		fakefs, ok := unwrapFilesystem[*fakeFS](fsys)
+		if ok {
+			fakefs.resetCounters()
+		}
+		benchmarkWalkFS(b, casefs, paths, 0, "")
+		if ok {
+			fakefs.reportMetricsPerOp(b)
+			fakefs.reportMetricsPer(b, float64(entries), "entry")
+		}
 		b.ReportAllocs()
 	})
 	var otherOpPath string
@@ -195,28 +221,48 @@ func BenchmarkWalkCaseFakeFS100k(b *testing.B) {
 		// Construct the casefs manually or it will get cached and the benchmark is invalid.
 		casefs := &caseFilesystem{
 			Filesystem: fsys,
-			realCaser:  newDefaultRealCaser(fsys),
+			realCaser: &defaultRealCaser{
+				fs:    fsys,
+				cache: newCaseCache(),
+			},
 		}
-		fakefs := unwrapFilesystem(fsys).(*fakefs)
-		fakefs.resetCounters()
-		benchmarkWalkFakeFS(b, casefs, paths, otherOpEvery, otherOpPath)
-		fakefs.reportMetricsPerOp(b)
-		fakefs.reportMetricsPer(b, entries, "entry")
+
+		fakefs, ok := unwrapFilesystem[*fakeFS](fsys)
+		if ok {
+			fakefs.resetCounters()
+		}
+		benchmarkWalkFS(b, casefs, paths, otherOpEvery, otherOpPath)
+		if ok {
+			fakefs.reportMetricsPerOp(b)
+			fakefs.reportMetricsPer(b, float64(entries), "entry")
+		}
 		b.ReportAllocs()
 	})
 }
 
-func benchmarkWalkFakeFS(b *testing.B, fsys Filesystem, paths []string, otherOpEvery int, otherOpPath string) {
+func benchmarkWalkFS(b *testing.B, fsys Filesystem, paths []string, otherOpEvery int, otherOpPath string) {
 	// Simulate a scanner pass over the filesystem. First walk it to
 	// discover all names, then stat each name individually to check if it's
 	// been deleted or not (pretending that they all existed in the
 	// database).
 
+	// NewFilesystem already installs metricsFS below the walk layer.
+	metrics, ok := unwrapFilesystem[*metricsFS](fsys)
+	if !ok {
+		b.Fatal("missing metricsFS")
+	}
+	root := metrics.next.URI()
+	registry := prometheus.NewRegistry()
+	for _, counter := range []*prometheus.CounterVec{metricTotalOperationsCount, metricTotalOperationSeconds, metricTotalBytesCount} {
+		counter.DeletePartialMatch(prometheus.Labels{"root": root})
+		registry.MustRegister(counter)
+	}
+
 	var ms0 runtime.MemStats
 	runtime.ReadMemStats(&ms0)
 	t0 := time.Now()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if err := doubleWalkFSWithOtherOps(fsys, paths, otherOpEvery, otherOpPath); err != nil {
 			b.Fatal(err)
 		}
@@ -230,10 +276,31 @@ func benchmarkWalkFakeFS(b *testing.B, fsys Filesystem, paths []string, otherOpE
 	b.ReportMetric(float64(t1.Sub(t0))/float64(b.N)/float64(len(paths)), "ns/entry")
 	b.ReportMetric(float64(ms1.Mallocs-ms0.Mallocs)/float64(b.N)/float64(len(paths)), "allocs/entry")
 	b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/float64(b.N)/float64(len(paths)), "B/entry")
+
+	families, err := registry.Gather()
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			var op, metricRoot string
+			for _, label := range metric.Label {
+				switch label.GetName() {
+				case "operation":
+					op = label.GetValue()
+				case "root":
+					metricRoot = label.GetValue()
+				}
+			}
+			if metricRoot == root {
+				b.Logf("%s %s = %g", op, strings.TrimPrefix(family.GetName(), "syncthing_fs_"), metric.GetCounter().GetValue())
+			}
+		}
+	}
 }
 
 func TestStressCaseFS(t *testing.T) {
-	// Exercise a bunch of paralell operations for stressing out race
+	// Exercise a bunch of parallel operations for stressing out race
 	// conditions in the realnamer cache etc.
 
 	const limit = 10 * time.Second
@@ -241,7 +308,7 @@ func TestStressCaseFS(t *testing.T) {
 		t.Skip("long test")
 	}
 
-	fsys, paths, err := fakefsForBenchmark(10_000, 0)
+	fsys, paths, err := fakefsForTest(10_000, 0, &OptionDetectCaseConflicts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,15 +345,13 @@ func doubleWalkFS(fsys Filesystem, paths []string) error {
 
 func doubleWalkFSWithOtherOps(fsys Filesystem, paths []string, otherOpEvery int, otherOpPath string) error {
 	i := 0
-	if err := fsys.Walk("/", func(path string, info FileInfo, err error) error {
+	if err := fsys.Walk(".", func(path string, info FileInfo, err error) error {
 		i++
 		if otherOpEvery != 0 && i%otherOpEvery == 0 {
-			// l.Infoln("AAA", otherOpPath)
 			if _, err := fsys.Lstat(otherOpPath); err != nil {
 				return err
 			}
 		}
-		// l.Infoln("CCC", path)
 		return err
 	}); err != nil {
 		return err
@@ -297,11 +362,9 @@ func doubleWalkFSWithOtherOps(fsys Filesystem, paths []string, otherOpEvery int,
 			i++
 			if otherOpEvery != 0 && i%otherOpEvery == 0 {
 				if _, err := fsys.Lstat(otherOpPath); err != nil {
-					// l.Infoln("AAA", otherOpPath)
 					return err
 				}
 			}
-			// l.Infoln("CCC", p)
 			if _, err := fsys.Lstat(p); err != nil {
 				return err
 			}
@@ -311,11 +374,11 @@ func doubleWalkFSWithOtherOps(fsys Filesystem, paths []string, otherOpEvery int,
 	return nil
 }
 
-func fakefsForBenchmark(nfiles int, latency time.Duration) (Filesystem, []string, error) {
-	fsys := NewFilesystem(FilesystemTypeFake, fmt.Sprintf("fakefsForBenchmark?files=%d&insens=true&latency=%s", nfiles, latency))
+func fakefsForTest(nfiles int, latency time.Duration, opts ...Option) (Filesystem, []string, error) {
+	fsys := NewFilesystem(FilesystemTypeFake, fmt.Sprintf("fakefsForBenchmark?files=%d&insens=true&latency=%s", nfiles, latency), opts...)
 
 	var paths []string
-	if err := fsys.Walk("/", func(path string, info FileInfo, err error) error {
+	if err := fsys.Walk(".", func(path string, info FileInfo, err error) error {
 		paths = append(paths, path)
 		return err
 	}); err != nil {
@@ -325,7 +388,23 @@ func fakefsForBenchmark(nfiles int, latency time.Duration) (Filesystem, []string
 		return nil, nil, errors.New("didn't find enough stuff")
 	}
 
-	sort.Strings(paths)
+	slices.Sort(paths)
+
+	return fsys, paths, nil
+}
+
+func realfsForTest(path string) (Filesystem, []string, error) {
+	fsys := NewFilesystem(FilesystemTypeBasic, path)
+
+	var paths []string
+	if err := fsys.Walk(".", func(path string, info FileInfo, err error) error {
+		paths = append(paths, path)
+		return err
+	}); err != nil {
+		return nil, nil, err
+	}
+
+	slices.Sort(paths)
 
 	return fsys, paths, nil
 }

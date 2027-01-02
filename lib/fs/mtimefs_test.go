@@ -8,26 +8,25 @@ package fs
 
 import (
 	"errors"
-	"io/ioutil"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
+
+	"github.com/syncthing/syncthing/lib/build"
 )
 
 func TestMtimeFS(t *testing.T) {
-	os.RemoveAll("testdata")
-	defer os.RemoveAll("testdata")
-	os.Mkdir("testdata", 0755)
-	ioutil.WriteFile("testdata/exists0", []byte("hello"), 0644)
-	ioutil.WriteFile("testdata/exists1", []byte("hello"), 0644)
-	ioutil.WriteFile("testdata/exists2", []byte("hello"), 0644)
+	td := t.TempDir()
+	os.Mkdir(filepath.Join(td, "testdata"), 0o755)
+	os.WriteFile(filepath.Join(td, "testdata", "exists0"), []byte("hello"), 0o644)
+	os.WriteFile(filepath.Join(td, "testdata", "exists1"), []byte("hello"), 0o644)
+	os.WriteFile(filepath.Join(td, "testdata", "exists2"), []byte("hello"), 0o644)
 
 	// a random time with nanosecond precision
 	testTime := time.Unix(1234567890, 123456789)
 
-	mtimefs := newMtimeFS(newBasicFilesystem("."), make(mapStore))
+	mtimefs := newMtimeFS(td, make(mapStore))
 
 	// Do one Chtimes call that will go through to the normal filesystem
 	mtimefs.chtimes = os.Chtimes
@@ -62,7 +61,7 @@ func TestMtimeFS(t *testing.T) {
 	// when looking directly on disk though.
 
 	for _, file := range []string{"testdata/exists1", "testdata/exists2"} {
-		if info, err := os.Lstat(file); err != nil {
+		if info, err := os.Lstat(filepath.Join(td, file)); err != nil {
 			t.Error("Lstat shouldn't fail:", err)
 		} else if info.ModTime().Equal(testTime) {
 			t.Errorf("Unexpected time match; %v == %v", info.ModTime(), testTime)
@@ -74,7 +73,7 @@ func TestMtimeFS(t *testing.T) {
 	// filesystems.
 
 	testTime = time.Now().Add(5 * time.Hour).Truncate(time.Minute)
-	os.Chtimes("testdata/exists0", testTime, testTime)
+	os.Chtimes(filepath.Join(td, "testdata/exists0"), testTime, testTime)
 	if info, err := mtimefs.Lstat("testdata/exists0"); err != nil {
 		t.Error("Lstat shouldn't fail:", err)
 	} else if !info.ModTime().Equal(testTime) {
@@ -83,17 +82,13 @@ func TestMtimeFS(t *testing.T) {
 }
 
 func TestMtimeFSWalk(t *testing.T) {
-	dir, err := ioutil.TempDir("", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	dir := t.TempDir()
 
-	underlying := NewFilesystem(FilesystemTypeBasic, dir)
-	mtimefs := newMtimeFS(underlying, make(mapStore))
+	mtimefs, walkFs := newMtimeFSWithWalk(dir, make(mapStore))
+	underlying := mtimefs.Filesystem
 	mtimefs.chtimes = failChtimes
 
-	if err := ioutil.WriteFile(filepath.Join(dir, "file"), []byte("hello"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -121,7 +116,10 @@ func TestMtimeFSWalk(t *testing.T) {
 	}
 
 	found := false
-	_ = mtimefs.Walk("", func(path string, info FileInfo, err error) error {
+	err = walkFs.Walk(".", func(path string, info FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
 		if path == "file" {
 			found = true
 			if !info.ModTime().Equal(newTime) {
@@ -130,6 +128,9 @@ func TestMtimeFSWalk(t *testing.T) {
 		}
 		return nil
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if !found {
 		t.Error("did not find")
@@ -137,17 +138,13 @@ func TestMtimeFSWalk(t *testing.T) {
 }
 
 func TestMtimeFSOpen(t *testing.T) {
-	dir, err := ioutil.TempDir("", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	dir := t.TempDir()
 
-	underlying := NewFilesystem(FilesystemTypeBasic, dir)
-	mtimefs := newMtimeFS(underlying, make(mapStore))
+	mtimefs := newMtimeFS(dir, make(mapStore))
+	underlying := mtimefs.Filesystem
 	mtimefs.chtimes = failChtimes
 
-	if err := ioutil.WriteFile(filepath.Join(dir, "file"), []byte("hello"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -178,6 +175,8 @@ func TestMtimeFSOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer fd.Close()
+
 	info, err := fd.Stat()
 	if err != nil {
 		t.Fatal(err)
@@ -188,19 +187,18 @@ func TestMtimeFSOpen(t *testing.T) {
 }
 
 func TestMtimeFSInsensitive(t *testing.T) {
-	switch runtime.GOOS {
-	case "darwin", "windows":
+	if build.IsDarwin || build.IsWindows {
 		// blatantly assume file systems here are case insensitive. Might be
 		// a spurious failure on oddly configured systems.
-	default:
+	} else {
 		t.Skip("need case insensitive FS")
 	}
 
 	theTest := func(t *testing.T, fs *mtimeFS, shouldSucceed bool) {
-		os.RemoveAll("testdata")
-		defer os.RemoveAll("testdata")
-		os.Mkdir("testdata", 0755)
-		ioutil.WriteFile("testdata/FiLe", []byte("hello"), 0644)
+		fs.RemoveAll("testdata")
+		defer fs.RemoveAll("testdata")
+		fs.Mkdir("testdata", 0o755)
+		WriteFile(fs, "testdata/FiLe", []byte("hello"), 0o644)
 
 		// a random time with nanosecond precision
 		testTime := time.Unix(1234567890, 123456789)
@@ -212,7 +210,7 @@ func TestMtimeFSInsensitive(t *testing.T) {
 			t.Error("Should not have failed:", err)
 		}
 
-		// Check that we get back the mtime we set, if we were supposed to succed.
+		// Check that we get back the mtime we set, if we were supposed to succeed.
 		info, err := fs.Lstat("testdata/FILE")
 		if err != nil {
 			t.Error("Lstat shouldn't fail:", err)
@@ -223,36 +221,36 @@ func TestMtimeFSInsensitive(t *testing.T) {
 
 	// The test should fail with a case sensitive mtimefs
 	t.Run("with case sensitive mtimefs", func(t *testing.T) {
-		theTest(t, newMtimeFS(newBasicFilesystem("."), make(mapStore)), false)
+		theTest(t, newMtimeFS(t.TempDir(), make(mapStore)), false)
 	})
 
 	// And succeed with a case insensitive one.
 	t.Run("with case insensitive mtimefs", func(t *testing.T) {
-		theTest(t, newMtimeFS(newBasicFilesystem("."), make(mapStore), WithCaseInsensitivity(true)), true)
+		theTest(t, newMtimeFS(t.TempDir(), make(mapStore), WithCaseInsensitivity(true)), true)
 	})
 }
 
 // The mapStore is a simple database
 
-type mapStore map[string][]byte
+type mapStore map[string][2]time.Time
 
-func (s mapStore) PutBytes(key string, data []byte) error {
-	s[key] = data
+func (s mapStore) PutMtime(_, name string, real, virtual time.Time) error {
+	s[name] = [2]time.Time{real, virtual}
 	return nil
 }
 
-func (s mapStore) Bytes(key string) (data []byte, ok bool, err error) {
-	data, ok = s[key]
-	return
+func (s mapStore) GetMtime(_, name string) (real, virtual time.Time) {
+	v := s[name]
+	return v[0], v[1]
 }
 
-func (s mapStore) Delete(key string) error {
-	delete(s, key)
+func (s mapStore) DeleteMtime(_, name string) error {
+	delete(s, name)
 	return nil
 }
 
 // failChtimes does nothing, and fails
-func failChtimes(name string, mtime, atime time.Time) error {
+func failChtimes(_ string, _, _ time.Time) error {
 	return errors.New("no")
 }
 
@@ -262,6 +260,14 @@ func evilChtimes(name string, mtime, atime time.Time) error {
 	return os.Chtimes(name, mtime.Add(300*time.Hour).Truncate(time.Hour), atime.Add(300*time.Hour).Truncate(time.Hour))
 }
 
-func newMtimeFS(fs Filesystem, db database, options ...MtimeFSOption) *mtimeFS {
-	return NewMtimeFS(fs, db, options...).(*mtimeFS)
+func newMtimeFS(path string, db database, options ...MtimeFSOption) *mtimeFS {
+	mtimefs, _ := newMtimeFSWithWalk(path, db, options...)
+	return mtimefs
+}
+
+func newMtimeFSWithWalk(path string, db database, options ...MtimeFSOption) (*mtimeFS, *walkFilesystem) {
+	fs := NewFilesystem(FilesystemTypeBasic, path, NewMtimeOption(db, "", options...))
+	wfs, _ := unwrapFilesystem[*walkFilesystem](fs)
+	mfs, _ := unwrapFilesystem[*mtimeFS](fs)
+	return mfs, wfs
 }

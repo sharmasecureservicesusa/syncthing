@@ -8,12 +8,20 @@ package model
 
 import (
 	"path/filepath"
-	"runtime"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/d4l3k/messagediff"
 
+	"github.com/syncthing/syncthing/internal/db/sqlite"
+	"github.com/syncthing/syncthing/lib/build"
 	"github.com/syncthing/syncthing/lib/config"
+	"github.com/syncthing/syncthing/lib/events"
+	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/ignore"
+	"github.com/syncthing/syncthing/lib/protocol"
+	"github.com/syncthing/syncthing/lib/rand"
 )
 
 type unifySubsCase struct {
@@ -96,7 +104,7 @@ func unifySubsCases() []unifySubsCase {
 		},
 	}
 
-	if runtime.GOOS == "windows" {
+	if build.IsWindows {
 		// Fixup path separators
 		for i := range cases {
 			for j, p := range cases[i].in {
@@ -114,20 +122,11 @@ func unifySubsCases() []unifySubsCase {
 	return cases
 }
 
-func unifyExists(f string, tc unifySubsCase) bool {
-	for _, e := range tc.exists {
-		if f == e {
-			return true
-		}
-	}
-	return false
-}
-
 func TestUnifySubs(t *testing.T) {
 	cases := unifySubsCases()
 	for i, tc := range cases {
 		exists := func(f string) bool {
-			return unifyExists(f, tc)
+			return slices.Contains(tc.exists, f)
 		}
 		out := unifySubs(tc.in, exists)
 		if diff, equal := messagediff.PrettyDiff(tc.out, out); !equal {
@@ -143,9 +142,163 @@ func BenchmarkUnifySubs(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for _, tc := range cases {
 			exists := func(f string) bool {
-				return unifyExists(f, tc)
+				return slices.Contains(tc.exists, f)
 			}
 			unifySubs(tc.in, exists)
 		}
+	}
+}
+
+type mtimeCountingDB struct {
+	*sqlite.DB
+	lookups int
+}
+
+func (db *mtimeCountingDB) GetMtime(folder, name string) (time.Time, time.Time) {
+	db.lookups++
+	return db.DB.GetMtime(folder, name)
+}
+
+func setupDeletionCheck(t testing.TB, cfg config.FolderConfiguration) (*folder, *mtimeCountingDB) {
+	t.Helper()
+	sdb, err := sqlite.Open(t.TempDir())
+	must(t, err)
+	t.Cleanup(func() { must(t, sdb.Close()) })
+
+	db := &mtimeCountingDB{DB: sdb}
+	f := newFolder(&model{sdb: db}, ignore.New(cfg.Filesystem()), cfg, events.NoopLogger, nil, nil)
+	return f, db
+}
+
+func TestDeletionCheckMtime(t *testing.T) {
+	cfg := newFolderConfig()
+	cfg.Path = rand.String(32) + "?insens=true&timeprecisionsecond=true"
+	f, db := setupDeletionCheck(t, cfg)
+
+	// Use a file in a subdirectory so we also stat the parent.
+	file := genFiles(1)[0]
+	file.Name = filepath.Join("dir", "file")
+	file.Size = int64(file.Blocks[0].Size)
+	must(t, f.mtimefs.Mkdir("dir", 0o755))
+	writeFile(t, f.mtimefs, file.Name, make([]byte, file.Size))
+	must(t, db.Update(f.ID, protocol.LocalDeviceID, []protocol.FileInfo{file}))
+
+	// The filesystem only supports whole seconds. We should still get the
+	// full precision when looking at the file through the mtime filesystem.
+	mtime := time.Unix(1234567890, 123)
+	must(t, f.mtimefs.Chtimes(file.Name, mtime, mtime))
+	info, err := f.mtimefs.Lstat(file.Name)
+	must(t, err)
+	if !info.ModTime().Equal(mtime) {
+		t.Fatalf("Got mtime %v, expected %v", info.ModTime(), mtime)
+	}
+
+	// A new file with the same contents is a rename candidate only
+	// when the old name has disappeared.
+	other := file
+	other.Name = "other"
+	other.BlocksHash = protocol.BlocksHash(other.Blocks)
+
+	check := func(wantChanges int, wantRename bool) {
+		t.Helper()
+		db.lookups = 0
+		changes, err := f.scanSubdirsDeletedAndIgnored(t.Context(), []string{""}, f.newScanBatch())
+		must(t, err)
+		if changes != wantChanges {
+			t.Errorf("Got %d changes, expected %d", changes, wantChanges)
+		}
+		if _, found := f.findRename(t.Context(), other, f.newScanBatch()); found != wantRename {
+			t.Errorf("Got rename = %v, expected %v", found, wantRename)
+		}
+		if db.lookups != 0 {
+			t.Errorf("Got %d unnecessary mtime lookups", db.lookups)
+		}
+	}
+
+	check(0, false)
+
+	// A case-only rename through the mtime filesystem should be visible
+	// to the deletion check even though the underlying fs is insensitive.
+	must(t, f.mtimefs.Rename(file.Name, filepath.Join("dir", "FILE")))
+	check(1, true)
+}
+
+func BenchmarkScanDeletedAndIgnored(b *testing.B) {
+	// Check for deletions in a folder with 10k unchanged files.
+	cfg := newFolderConfig()
+	cfg.FilesystemType = config.FilesystemTypeBasic
+	cfg.Path = b.TempDir()
+	f, db := setupDeletionCheck(b, cfg)
+	files := genFiles(10_000)
+	for _, file := range files {
+		writeFile(b, f.fs, file.Name, nil)
+	}
+	must(b, db.Update(f.ID, protocol.LocalDeviceID, files))
+
+	for _, tc := range []struct {
+		name string
+		fs   fs.Filesystem
+	}{
+		{"mtime=on", f.mtimefs},
+		{"mtime=off", f.fs},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			f.fs = tc.fs
+			scan := func() {
+				changes, err := f.scanSubdirsDeletedAndIgnored(b.Context(), []string{""}, f.newScanBatch())
+				if err != nil || changes != 0 {
+					b.Fatalf("got %d changes, %v", changes, err)
+				}
+			}
+
+			// Warm up the case cache and database before timing.
+			scan()
+			db.lookups = 0
+			b.ReportAllocs()
+			for b.Loop() {
+				scan()
+			}
+			b.ReportMetric(float64(db.lookups)/float64(b.N), "GetMtime/op")
+			b.ReportMetric(float64(len(files))*float64(b.N)/b.Elapsed().Seconds(), "files/s")
+		})
+	}
+}
+
+func TestSetPlatformData(t *testing.T) {
+	// Checks that setPlatformData runs without error when applied to a temp
+	// file, named differently than the given FileInfo.
+
+	fs := fs.NewFilesystem(fs.FilesystemTypeFake, rand.String(32))
+	if fd, err := fs.Create("file.tmp"); err != nil {
+		t.Fatal(err)
+	} else {
+		fd.Close()
+	}
+
+	xattr := []protocol.Xattr{{Name: "user.foo", Value: []byte("bar")}}
+	fi := &protocol.FileInfo{
+		Name:        "should be ignored",
+		Permissions: 0o400,
+		ModifiedS:   1234567890,
+		Platform: protocol.PlatformData{
+			Linux:   &protocol.XattrData{Xattrs: xattr},
+			Darwin:  &protocol.XattrData{Xattrs: xattr},
+			FreeBSD: &protocol.XattrData{Xattrs: xattr},
+			NetBSD:  &protocol.XattrData{Xattrs: xattr},
+		},
+	}
+
+	// Minimum required to support setPlatformData
+	sr := &sendReceiveFolder{
+		folder: &folder{
+			FolderConfiguration: config.FolderConfiguration{
+				SyncXattrs: true,
+			},
+			mtimefs: fs,
+		},
+	}
+
+	if err := sr.setPlatformData(fi, "file.tmp"); err != nil {
+		t.Error(err)
 	}
 }

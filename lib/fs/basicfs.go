@@ -9,43 +9,71 @@ package fs
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/user"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
+	"testing"
 	"time"
 
-	"github.com/shirou/gopsutil/v3/disk"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/syncthing/syncthing/lib/build"
 )
 
+const FilesystemTypeBasic FilesystemType = "basic"
+
 var (
-	errInvalidFilenameEmpty               = errors.New("name is invalid, must not be empty")
 	errInvalidFilenameWindowsSpacePeriod  = errors.New("name is invalid, must not end in space or period on Windows")
-	errInvalidFilenameWindowsReservedName = errors.New("name is invalid, contains Windows reserved name (NUL, COM1, etc.)")
-	errInvalidFilenameWindowsReservedChar = errors.New("name is invalid, contains Windows reserved character (?, *, etc.)")
-	errNotRelative                        = errors.New("not a relative path")
+	errInvalidFilenameWindowsReservedName = errors.New("name is invalid, contains Windows reserved name")
+	errInvalidFilenameWindowsReservedChar = errors.New("name is invalid, contains Windows reserved character")
+	errTraversingSymlink                  = errors.New("traversing symlink")
 )
+
+var testingRootCloseDelay time.Duration = 0
 
 type OptionJunctionsAsDirs struct{}
 
-func (o *OptionJunctionsAsDirs) apply(fs Filesystem) {
+func (*OptionJunctionsAsDirs) apply(fs Filesystem) Filesystem {
 	if basic, ok := fs.(*BasicFilesystem); !ok {
-		l.Warnln("WithJunctionsAsDirs must only be used with FilesystemTypeBasic")
+		slog.Warn("WithJunctionsAsDirs must only be used with FilesystemTypeBasic")
 	} else {
 		basic.junctionsAsDirs = true
 	}
+	return fs
 }
 
-func (o *OptionJunctionsAsDirs) String() string {
+func (*OptionJunctionsAsDirs) String() string {
 	return "junctionsAsDirs"
 }
 
 // The BasicFilesystem implements all aspects by delegating to package os.
-// All paths are relative to the root and cannot (should not) escape the root directory.
+// Paths are relative to the root. On Windows, JunctionsAsDirs allows
+// following junctions to targets outside the root.
 type BasicFilesystem struct {
-	root            string
+	rootPath        string
 	junctionsAsDirs bool
 	options         []Option
+	userCache       *userCache
+	groupCache      *groupCache
+
+	rootMut        sync.Mutex
+	root           *os.Root
+	rootUsage      int
+	rootCloseDelay time.Duration
+	rootCloseTimer *time.Timer
+}
+
+type (
+	userCache  = valueCache[string, *user.User]
+	groupCache = valueCache[string, *user.Group]
+)
+
+func init() {
+	RegisterFilesystemType(FilesystemTypeBasic, func(root string, opts ...Option) (Filesystem, error) {
+		return newBasicFilesystem(root, opts...), nil
+	})
 }
 
 func newBasicFilesystem(root string, opts ...Option) *BasicFilesystem {
@@ -56,11 +84,11 @@ func newBasicFilesystem(root string, opts ...Option) *BasicFilesystem {
 	// The reason it's done like this:
 	// C:          ->  C:\            ->  C:\        (issue that this is trying to fix)
 	// C:\somedir  ->  C:\somedir\    ->  C:\somedir
-	// C:\somedir\ ->  C:\somedir\\   ->  C:\somedir
+	// C:\somedir\ ->  C:\somedir\    ->  C:\somedir
 	// This way in the tests, we get away without OS specific separators
 	// in the test configs.
 	sep := string(filepath.Separator)
-	root = filepath.Dir(root + sep)
+	root = filepath.Clean(filepath.Dir(root + sep))
 
 	// Attempt tilde expansion; leave unchanged in case of error
 	if path, err := ExpandTilde(root); err == nil {
@@ -79,78 +107,65 @@ func newBasicFilesystem(root string, opts ...Option) *BasicFilesystem {
 
 	// Attempt to enable long filename support on Windows. We may still not
 	// have an absolute path here if the previous steps failed.
-	if runtime.GOOS == "windows" {
+	if build.IsWindows {
 		root = longFilenameSupport(root)
 	}
 
 	fs := &BasicFilesystem{
-		root:    root,
-		options: opts,
+		rootPath:   root,
+		options:    opts,
+		userCache:  newValueCache(time.Hour, user.LookupId),
+		groupCache: newValueCache(time.Hour, user.LookupGroupId),
 	}
+
+	// Close roots immediately in tests so they don't outlive temporary directories.
+	if testing.Testing() {
+		fs.rootCloseDelay = testingRootCloseDelay
+	} else {
+		fs.rootCloseDelay = 15 * time.Second
+	}
+
 	for _, opt := range opts {
 		opt.apply(fs)
 	}
 	return fs
 }
 
-// rooted expands the relative path to the full path that is then used with os
-// package. If the relative path somehow causes the final path to escape the root
-// directory, this returns an error, to prevent accessing files that are not in the
-// shared directory.
-func (f *BasicFilesystem) rooted(rel string) (string, error) {
-	return rooted(rel, f.root)
+func (f *BasicFilesystem) rooted(name string) (string, error) {
+	return rooted(name, f.rootPath)
 }
 
-func rooted(rel, root string) (string, error) {
-	// The root must not be empty.
-	if root == "" {
-		return "", errInvalidFilenameEmpty
+func rooted(name, prefix string) (string, error) {
+	if prefix == "" {
+		return "", errPathInvalid
 	}
-
-	var err error
-	// Takes care that rel does not try to escape
-	rel, err = Canonicalize(rel)
+	name, err := Canonicalize(name)
 	if err != nil {
 		return "", err
 	}
-
-	return filepath.Join(root, rel), nil
-}
-
-func (f *BasicFilesystem) unrooted(path string) string {
-	return rel(path, f.root)
+	joined := filepath.Join(prefix, name)
+	if _, err := filepath.Rel(prefix, joined); err != nil {
+		return "", err
+	}
+	return joined, nil
 }
 
 func (f *BasicFilesystem) Chmod(name string, mode FileMode) error {
-	name, err := f.rooted(name)
-	if err != nil {
-		return err
-	}
-	return os.Chmod(name, os.FileMode(mode))
-}
-
-func (f *BasicFilesystem) Lchown(name string, uid, gid int) error {
-	name, err := f.rooted(name)
-	if err != nil {
-		return err
-	}
-	return os.Lchown(name, uid, gid)
+	return f.withRoot(func(root filesystemRoot) error {
+		return root.Chmod(name, os.FileMode(mode))
+	})
 }
 
 func (f *BasicFilesystem) Chtimes(name string, atime time.Time, mtime time.Time) error {
-	name, err := f.rooted(name)
-	if err != nil {
-		return err
-	}
-	return os.Chtimes(name, atime, mtime)
+	return f.withRoot(func(root filesystemRoot) error {
+		return root.Chtimes(name, atime, mtime)
+	})
 }
 
 func (f *BasicFilesystem) Mkdir(name string, perm FileMode) error {
-	name, err := f.rooted(name)
-	if err != nil {
-		return err
-	}
-	return os.Mkdir(name, os.FileMode(perm))
+	return f.withRoot(func(root filesystemRoot) error {
+		return root.Mkdir(name, os.FileMode(perm))
+	})
 }
 
 // MkdirAll creates a directory named path, along with any necessary parents,
@@ -158,19 +173,25 @@ func (f *BasicFilesystem) Mkdir(name string, perm FileMode) error {
 // The permission bits perm are used for all directories that MkdirAll creates.
 // If path is already a directory, MkdirAll does nothing and returns nil.
 func (f *BasicFilesystem) MkdirAll(path string, perm FileMode) error {
-	path, err := f.rooted(path)
-	if err != nil {
-		return err
+	opened := false
+	mkdir := func(root filesystemRoot) error {
+		opened = true
+		return root.MkdirAll(path, os.FileMode(perm))
 	}
-
-	return f.mkdirAll(path, os.FileMode(perm))
+	err := f.withRoot(mkdir)
+	if !opened && errors.Is(err, os.ErrNotExist) {
+		if !filepath.IsLocal(path) {
+			return errPathTraversingUpwards
+		}
+		if err := os.MkdirAll(f.rootPath, os.FileMode(perm)); err != nil {
+			return err
+		}
+		return f.withRoot(mkdir)
+	}
+	return err
 }
 
 func (f *BasicFilesystem) Lstat(name string) (FileInfo, error) {
-	name, err := f.rooted(name)
-	if err != nil {
-		return nil, err
-	}
 	fi, err := f.underlyingLstat(name)
 	if err != nil {
 		return nil, err
@@ -178,35 +199,26 @@ func (f *BasicFilesystem) Lstat(name string) (FileInfo, error) {
 	return basicFileInfo{fi}, err
 }
 
-func (f *BasicFilesystem) Remove(name string) error {
-	name, err := f.rooted(name)
-	if err != nil {
-		return err
-	}
-	return os.Remove(name)
-}
-
 func (f *BasicFilesystem) RemoveAll(name string) error {
-	name, err := f.rooted(name)
-	if err != nil {
-		return err
-	}
-	return os.RemoveAll(name)
+	return f.withRoot(func(root filesystemRoot) error {
+		return root.RemoveAll(name)
+	})
 }
 
 func (f *BasicFilesystem) Rename(oldpath, newpath string) error {
-	oldpath, err := f.rooted(oldpath)
-	if err != nil {
-		return err
-	}
-	newpath, err = f.rooted(newpath)
-	if err != nil {
-		return err
-	}
-	return os.Rename(oldpath, newpath)
+	return f.withRoot(func(root filesystemRoot) error {
+		return root.Rename(oldpath, newpath)
+	})
 }
 
 func (f *BasicFilesystem) Stat(name string) (FileInfo, error) {
+	// Stat/Lstat are fast system calls, and we need to keep them that way,
+	// because we do it thousands and millions of times while scanning.
+	// (*os.Root).Stat/Lstat is orders of magnitude slower than standard
+	// OS package, because it traverses the whole directory chain using
+	// openAt. We can't afford that, so for these calls specifically we do
+	// the quicker lexicographic-only patch check and then use the standard
+	// OS call.
 	name, err := f.rooted(name)
 	if err != nil {
 		return nil, err
@@ -219,11 +231,21 @@ func (f *BasicFilesystem) Stat(name string) (FileInfo, error) {
 }
 
 func (f *BasicFilesystem) DirNames(name string) ([]string, error) {
+	// For the same reason as Stat/Lstat, we take a shortcut here and use a
+	// slightly fast-and-loose name comparison and regular file open instead
+	// of going through os.Root.
 	name, err := f.rooted(name)
 	if err != nil {
 		return nil, err
 	}
-	fd, err := os.OpenFile(name, OptReadOnly, 0777)
+	var fd *os.File
+	if name == f.rootPath {
+		// The configured root may itself be a symlink.
+		fd, err = os.OpenFile(name, OptReadOnly, 0o777)
+	} else {
+		// Other paths should not be symlinks.
+		fd, err = os.OpenFile(name, OptReadOnly|optNoFollow, 0o777)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -237,66 +259,61 @@ func (f *BasicFilesystem) DirNames(name string) ([]string, error) {
 	return names, nil
 }
 
+// Open opens the file for reading, while not following symlinks.
 func (f *BasicFilesystem) Open(name string) (File, error) {
-	rootedName, err := f.rooted(name)
+	// (*os.Root).OpenFile doesn't honour O_NOFOLLOW so we fake it here;
+	// check before opening that it's a normal file, and after opening that
+	// it's still the same file as when we checked.
+
+	info, err := f.Lstat(name)
 	if err != nil {
 		return nil, err
 	}
-	fd, err := os.Open(rootedName)
+	if info.Mode()&ModeSymlink != 0 {
+		return nil, errTraversingSymlink
+	}
+	fd, err := f.OpenFile(name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
-	return basicFile{fd, name}, err
+	opened, err := fd.Stat()
+	if err != nil {
+		fd.Close()
+		return nil, err
+	}
+	if !f.SameFile(info, opened) {
+		fd.Close()
+		return nil, errTraversingSymlink
+	}
+	return fd, nil
 }
 
 func (f *BasicFilesystem) OpenFile(name string, flags int, mode FileMode) (File, error) {
-	rootedName, err := f.rooted(name)
-	if err != nil {
-		return nil, err
-	}
-	fd, err := os.OpenFile(rootedName, flags, os.FileMode(mode))
+	var fd *os.File
+	err := f.withRoot(func(root filesystemRoot) error {
+		var err error
+		fd, err = openFile(root, name, flags, os.FileMode(mode))
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 	return basicFile{fd, name}, err
 }
 
+// Create opens a file for writing, creating it as required. On Unix
+// it refuses to follow a symlink at the final path component.
 func (f *BasicFilesystem) Create(name string) (File, error) {
-	rootedName, err := f.rooted(name)
-	if err != nil {
-		return nil, err
-	}
-	fd, err := os.Create(rootedName)
-	if err != nil {
-		return nil, err
-	}
-	return basicFile{fd, name}, err
+	return f.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
 }
 
-func (f *BasicFilesystem) Walk(root string, walkFn WalkFunc) error {
+func (*BasicFilesystem) Walk(_ string, _ WalkFunc) error {
 	// implemented in WalkFilesystem
 	return errors.New("not implemented")
 }
 
-func (f *BasicFilesystem) Glob(pattern string) ([]string, error) {
-	pattern, err := f.rooted(pattern)
-	if err != nil {
-		return nil, err
-	}
-	files, err := filepath.Glob(pattern)
-	unrooted := make([]string, len(files))
-	for i := range files {
-		unrooted[i] = f.unrooted(files[i])
-	}
-	return unrooted, err
-}
-
-func (f *BasicFilesystem) Usage(name string) (Usage, error) {
-	name, err := f.rooted(name)
-	if err != nil {
-		return Usage{}, err
-	}
-	u, err := disk.Usage(name)
+func (f *BasicFilesystem) Usage() (Usage, error) {
+	u, err := disk.Usage(f.rootPath)
 	if err != nil {
 		return Usage{}, err
 	}
@@ -306,19 +323,19 @@ func (f *BasicFilesystem) Usage(name string) (Usage, error) {
 	}, nil
 }
 
-func (f *BasicFilesystem) Type() FilesystemType {
+func (*BasicFilesystem) Type() FilesystemType {
 	return FilesystemTypeBasic
 }
 
 func (f *BasicFilesystem) URI() string {
-	return strings.TrimPrefix(f.root, `\\?\`)
+	return strings.TrimPrefix(f.rootPath, `\\?\`)
 }
 
 func (f *BasicFilesystem) Options() []Option {
 	return f.options
 }
 
-func (f *BasicFilesystem) SameFile(fi1, fi2 FileInfo) bool {
+func (*BasicFilesystem) SameFile(fi1, fi2 FileInfo) bool {
 	// Like os.SameFile, we always return false unless fi1 and fi2 were created
 	// by this package's Stat/Lstat method.
 	f1, ok1 := fi1.(basicFileInfo)
@@ -330,9 +347,14 @@ func (f *BasicFilesystem) SameFile(fi1, fi2 FileInfo) bool {
 	return os.SameFile(f1.osFileInfo(), f2.osFileInfo())
 }
 
+func (*BasicFilesystem) underlying() (Filesystem, bool) {
+	return nil, false
+}
+
 // basicFile implements the fs.File interface on top of an os.File
 type basicFile struct {
 	*os.File
+
 	name string
 }
 
@@ -373,12 +395,12 @@ func longFilenameSupport(path string) string {
 	return path
 }
 
-type ErrWatchEventOutsideRoot struct{ msg string }
+type WatchEventOutsideRootError struct{ msg string }
 
-func (e *ErrWatchEventOutsideRoot) Error() string {
+func (e *WatchEventOutsideRootError) Error() string {
 	return e.msg
 }
 
-func (f *BasicFilesystem) newErrWatchEventOutsideRoot(absPath string, roots []string) *ErrWatchEventOutsideRoot {
-	return &ErrWatchEventOutsideRoot{fmt.Sprintf("Watching for changes encountered an event outside of the filesystem root: f.root==%v, roots==%v, path==%v. This should never happen, please report this message to forum.syncthing.net.", f.root, roots, absPath)}
+func (f *BasicFilesystem) newErrWatchEventOutsideRoot(absPath string, roots []string) *WatchEventOutsideRootError {
+	return &WatchEventOutsideRootError{fmt.Sprintf("Watching for changes encountered an event outside of the filesystem root: f.root==%v, roots==%v, path==%v. This should never happen, please report this message to forum.syncthing.net.", f.rootPath, roots, absPath)}
 }
